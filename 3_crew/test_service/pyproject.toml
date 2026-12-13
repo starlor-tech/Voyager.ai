@@ -1,0 +1,25 @@
+[project]
+name = "test_service"
+version = "0.1.0"
+description = "test_service using crewAI"
+authors = [{ name = "Your Name", email = "you@example.com" }]
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "chromadb>=1.1.1",
+    "crewai[tools]==1.7.1",
+]
+
+[project.scripts]
+test_service = "test_service.main:run"
+run_crew = "test_service.main:run"
+train = "test_service.main:train"
+replay = "test_service.main:replay"
+test = "test_service.main:test"
+run_with_trigger = "test_service.main:run_with_trigger"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.crewai]
+type = "crew"

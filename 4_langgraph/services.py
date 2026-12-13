@@ -1,0 +1,504 @@
+import asyncio
+import json
+import os
+import re
+import smtplib
+import time
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from io import BytesIO
+from typing import Callable, Optional, Dict, Any
+
+import aiosqlite
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from auth import get_current_user
+
+_monitor_task: Optional[asyncio.Task] = None
+
+
+# --------------------------------------------------
+# ASYNC SMTP EMAIL HELPER (USED BY auth.py & services.py)
+# --------------------------------------------------
+
+def _send_email_sync(to_email: str, subject: str, body_text: str, html_body: Optional[str] = None):
+    smtp_host = os.getenv("SMTP_HOST", "").strip()
+    smtp_port = int(os.getenv("SMTP_PORT") or "587")
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_pass = os.getenv("SMTP_PASS", "").strip()
+    from_email = os.getenv("SMTP_FROM", smtp_user or "noreply@voyagerai.local").strip()
+
+    if not smtp_host or not smtp_user or not smtp_pass:
+        print(f"\n[DEV EMAIL -> {to_email}]\nSubject: {subject}\n{body_text}\n")
+        return
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = f"VoyagerAI Travel Concierge <{from_email}>"
+    msg["To"] = to_email
+    msg.attach(MIMEText(body_text, "plain", "utf-8"))
+    if html_body:
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+    with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+        server.starttls()
+        server.login(smtp_user, smtp_pass)
+        server.sendmail(from_email, [to_email], msg.as_string())
+
+
+async def send_email_async(
+    to_email: str,
+    subject: str,
+    body_text: str,
+    html_body: Optional[str] = None,
+):
+    await asyncio.to_thread(_send_email_sync, to_email, subject, body_text, html_body)
+
+
+# --------------------------------------------------
+# DATABASE TABLES & MIGRATIONS
+# --------------------------------------------------
+
+async def init_service_tables(db_conn: aiosqlite.Connection):
+    await db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS price_watches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            email TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            destination TEXT NOT NULL,
+            depart_date TEXT NOT NULL,
+            return_date TEXT,
+            booked_flight_price REAL NOT NULL,
+            hotel_budget REAL,
+            preferences TEXT,
+            last_checked_at REAL,
+            last_notified_at REAL,
+            is_active INTEGER DEFAULT 1,
+            created_at REAL NOT NULL
+        )
+    """)
+    await db_conn.commit()
+
+
+async def upgrade_service_schema(db_conn: aiosqlite.Connection):
+    for col_def in [
+        "hotel_budget REAL",
+        "preferences TEXT",
+        "last_notified_at REAL",
+        "is_active INTEGER DEFAULT 1",
+        "created_at REAL",
+    ]:
+        try:
+            await db_conn.execute(f"ALTER TABLE price_watches ADD COLUMN {col_def}")
+        except Exception:
+            pass
+    await db_conn.commit()
+
+
+# --------------------------------------------------
+# LIVE FARE & HOTEL DEAL CHECKER FOR WATCHES
+# --------------------------------------------------
+
+def _extract_lowest_price(raw_output: Any) -> Optional[float]:
+    """Parses structured JSON or text tool output to find the lowest numeric fare."""
+    if raw_output is None:
+        return None
+    text = raw_output if isinstance(raw_output, str) else json.dumps(raw_output)
+
+    try:
+        parsed = json.loads(text)
+        candidates = []
+
+        def _walk(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k in ("price", "total_price", "lowest_price", "fare", "amount") and isinstance(v, (int, float)):
+                        if v > 0:
+                            candidates.append(float(v))
+                    else:
+                        _walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        _walk(parsed)
+        if candidates:
+            return min(candidates)
+    except Exception:
+        pass
+
+    matches = re.findall(r"(?:INR|₹|Rs\.?)\s*([0-9,]+(?:\.[0-9]+)?)", text, flags=re.IGNORECASE)
+    nums = [float(m.replace(",", "")) for m in matches if float(m.replace(",", "")) > 100]
+    return min(nums) if nums else None
+
+
+async def _evaluate_single_watch(db_conn: aiosqlite.Connection, watch: tuple):
+    (
+        watch_id,
+        user_id,
+        email,
+        origin,
+        destination,
+        depart_date,
+        return_date,
+        target_budget,
+        hotel_budget,
+        preferences,
+    ) = watch
+
+    from flighttools import get_smart_flight_tool
+    from hoteltools import get_hotel_tool
+
+    flight_tool = get_smart_flight_tool()
+    hotel_tool = get_hotel_tool()
+
+    flight_summary = ""
+    hotel_summary = ""
+    alerts_triggered = []
+
+    # 1. Check live flight fares
+    try:
+        flight_args: Dict[str, Any] = {
+            "origin": origin,
+            "destination": destination,
+            "departure_date": depart_date,
+        }
+        if return_date:
+            flight_args["return_date"] = return_date
+
+        flight_res = await flight_tool.ainvoke(flight_args)
+        lowest_flight = _extract_lowest_price(flight_res)
+        if lowest_flight is not None:
+            flight_summary = f"Lowest live flight fare ({origin} -> {destination} on {depart_date}): INR {lowest_flight:,.0f}"
+            if lowest_flight < float(target_budget):
+                savings = float(target_budget) - lowest_flight
+                alerts_triggered.append(
+                    f"Flight Price Drop: INR {lowest_flight:,.0f} (saves INR {savings:,.0f} vs your INR {target_budget:,.0f} target)"
+                )
+    except Exception as err:
+        print(f"[PriceMonitor] Flight check error for watch #{watch_id}: {err}")
+
+    # 2. Check matching hotel offers within hotel_budget / preferences
+    try:
+        effective_hotel_cap = float(hotel_budget) if hotel_budget else round(float(target_budget) * 0.45, 2)
+        checkout = return_date or depart_date
+        if checkout > depart_date:
+            hotel_res = await hotel_tool.ainvoke({
+                "city": destination,
+                "check_in": depart_date,
+                "check_out": checkout,
+                "adults": 1,
+            })
+            lowest_hotel = _extract_lowest_price(hotel_res)
+            if lowest_hotel is not None and lowest_hotel <= effective_hotel_cap:
+                hotel_summary = (
+                    f"Matching Hotel Deal in {destination} ({depart_date} to {checkout}): "
+                    f"starting at INR {lowest_hotel:,.0f} (within your INR {effective_hotel_cap:,.0f} stay budget)"
+                )
+                alerts_triggered.append(hotel_summary)
+    except Exception as err:
+        print(f"[PriceMonitor] Hotel check error for watch #{watch_id}: {err}")
+
+    now = time.time()
+    await db_conn.execute(
+        "UPDATE price_watches SET last_checked_at = ? WHERE id = ?",
+        (now, watch_id),
+    )
+
+    if alerts_triggered and email:
+        pref_line = f"\nSaved Trip Preferences: {preferences}" if preferences else ""
+        subject = f"VoyagerAI Deal Alert: {origin} to {destination} ({depart_date})"
+        body_text = (
+            f"Hi {user_id},\n\n"
+            f"Good news! Our background deal monitor found new savings matching your trip watch:\n\n"
+            + "\n".join(f"• {item}" for item in alerts_triggered)
+            + f"\n\n{flight_summary}\n{hotel_summary}{pref_line}\n\n"
+            f"Log in to VoyagerAI to compare platforms and lock in your booking.\n"
+            f"— VoyagerAI Travel Concierge"
+        )
+        await send_email_async(to_email=email, subject=subject, body_text=body_text)
+        await db_conn.execute(
+            "UPDATE price_watches SET last_notified_at = ? WHERE id = ?",
+            (now, watch_id),
+        )
+
+    await db_conn.commit()
+
+
+async def _price_monitor_loop(get_db_conn: Callable[[], Optional[aiosqlite.Connection]]):
+    interval_hours = float(os.getenv("PRICE_CHECK_INTERVAL_HOURS") or "4")
+    interval_seconds = max(300.0, interval_hours * 3600.0)
+
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            db = get_db_conn()
+            if db is None:
+                continue
+
+            async with db.execute(
+                """
+                SELECT rowid, user_id, email, origin, destination, depart_date, return_date,
+                       booked_flight_price, hotel_budget, preferences
+                FROM price_watches
+                WHERE COALESCE(is_active, 1) = 1
+                """
+            ) as cursor:
+                watches = await cursor.fetchall()
+
+            for watch in watches:
+                await _evaluate_single_watch(db, watch)
+        except asyncio.CancelledError:
+            break
+        except Exception as err:
+            print(f"[PriceMonitor] Loop error: {err}")
+
+
+def start_price_monitor(get_db_conn: Callable[[], Optional[aiosqlite.Connection]]):
+    global _monitor_task
+    if _monitor_task is None or _monitor_task.done():
+        _monitor_task = asyncio.create_task(_price_monitor_loop(get_db_conn))
+
+
+def stop_price_monitor():
+    global _monitor_task
+    if _monitor_task and not _monitor_task.done():
+        _monitor_task.cancel()
+        _monitor_task = None
+
+
+# --------------------------------------------------
+# PDF GENERATOR HELPER
+# --------------------------------------------------
+
+def _build_pdf_bytes(title: str, content: str) -> bytes:
+    """Builds a clean downloadable PDF using reportlab if installed, or minimal valid PDF fallback."""
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+
+        buf = BytesIO()
+        c = canvas.Canvas(buf, pagesize=A4)
+        width, height = A4
+        y = height - 50
+
+        c.setFont("Helvetica-Bold", 15)
+        c.drawString(45, y, title[:90])
+        y -= 28
+
+        c.setFont("Helvetica", 10)
+        for raw_line in content.splitlines():
+            clean_line = re.sub(r"[#*`]", "", raw_line).strip()
+            if not clean_line:
+                y -= 10
+                continue
+            while len(clean_line) > 95:
+                c.drawString(45, y, clean_line[:95])
+                clean_line = clean_line[95:]
+                y -= 14
+                if y < 50:
+                    c.showPage()
+                    c.setFont("Helvetica", 10)
+                    y = height - 50
+            c.drawString(45, y, clean_line)
+            y -= 14
+            if y < 50:
+                c.showPage()
+                c.setFont("Helvetica", 10)
+                y = height - 50
+
+        c.save()
+        return buf.getvalue()
+    except ImportError:
+        # Lightweight pure-Python PDF fallback when reportlab is not installed
+        safe_text = f"{title}\n\n{content}".encode("latin-1", errors="replace").decode("latin-1")
+        safe_text = safe_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        lines = safe_text.splitlines()[:55]
+        tj_ops = "\n".join(f"({line[:95]}) Tj T*" for line in lines)
+        stream = f"BT /F1 10 Tf 40 780 Td 13 TL {tj_ops} ET"
+        pdf = (
+            "%PDF-1.4\n"
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+            "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+            f"5 0 obj << /Length {len(stream)} >> stream\n{stream}\nendstream endobj\n"
+            "xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+            "0000000115 00000 n \n0000000241 00000 n \n0000000311 00000 n \n"
+            "trailer << /Size 6 /Root 1 0 R >>\nstartxref\n"
+            f"{365 + len(stream)}\n%%EOF"
+        )
+        return pdf.encode("latin-1")
+
+
+# --------------------------------------------------
+# API SCHEMAS & ROUTES
+# --------------------------------------------------
+
+class WatchPriceRequest(BaseModel):
+    origin: str = Field(..., min_length=2)
+    destination: str = Field(..., min_length=2)
+    depart_date: str
+    return_date: Optional[str] = None
+    booked_flight_price: float = Field(..., gt=0)
+    hotel_budget: Optional[float] = None
+    preferences: Optional[str] = None
+
+
+class ItineraryExportRequest(BaseModel):
+    trip_title: str
+    itinerary_text: str
+
+
+def register_service_routes(get_db_conn: Callable[[], Optional[aiosqlite.Connection]]) -> APIRouter:
+    router = APIRouter(tags=["Travel Services"])
+
+    @router.post("/watch-price")
+    async def create_price_watch(
+        req: WatchPriceRequest,
+        current_user: Dict[str, str] = Depends(get_current_user),
+    ):
+        db = get_db_conn()
+        if db is None:
+            raise HTTPException(status_code=503, detail="Database not ready.")
+
+        # Fetch canonical email from users table so Google & local users both receive alerts
+        async with db.execute(
+            "SELECT email FROM users WHERE user_id = ?",
+            (current_user["user_id"],),
+        ) as cur:
+            row = await cur.fetchone()
+
+        target_email = row[0] if row else current_user.get("email")
+        if not target_email:
+            raise HTTPException(status_code=400, detail="No registered email found for this account.")
+
+        now = time.time()
+        await db.execute(
+            """
+            INSERT INTO price_watches (
+                user_id, email, origin, destination, depart_date, return_date,
+                booked_flight_price, hotel_budget, preferences, is_active, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                current_user["user_id"],
+                target_email,
+                req.origin.strip(),
+                req.destination.strip(),
+                req.depart_date.strip(),
+                req.return_date.strip() if req.return_date else None,
+                req.booked_flight_price,
+                req.hotel_budget,
+                req.preferences,
+                now,
+            ),
+        )
+        await db.commit()
+
+        await send_email_async(
+            to_email=target_email,
+            subject=f"Price & Hotel Alert Activated: {req.origin} → {req.destination}",
+            body_text=(
+                f"Hi {current_user['user_id']},\n\n"
+                f"We are now monitoring flight price drops and matching hotel offers for:\n"
+                f"• Route: {req.origin} → {req.destination}\n"
+                f"• Dates: {req.depart_date}" + (f" to {req.return_date}" if req.return_date else " (One-way)") + "\n"
+                f"• Target Total Budget: INR {req.booked_flight_price:,.0f}\n"
+                + (f"• Hotel Stay Budget: INR {req.hotel_budget:,.0f}\n" if req.hotel_budget else "")
+                + (f"• Preferences: {req.preferences}\n" if req.preferences else "")
+                + "\nYou will receive an email alert as soon as fares drop or matching hotel deals open up.\n"
+                "— VoyagerAI"
+            ),
+        )
+
+        return {
+            "message": f"Price-drop & hotel offer alerts activated! Notifications will be sent to {target_email}."
+        }
+
+    @router.get("/watch-price")
+    async def list_price_watches(current_user: Dict[str, str] = Depends(get_current_user)):
+        db = get_db_conn()
+        async with db.execute(
+            """
+            SELECT rowid, origin, destination, depart_date, return_date,
+                   booked_flight_price, hotel_budget, preferences, COALESCE(is_active, 1)
+            FROM price_watches
+            WHERE user_id = ? AND is_active = 1
+            ORDER BY rowid DESC
+            """,
+            (current_user["user_id"],),
+        ) as cur:
+            rows = await cur.fetchall()
+
+        return {
+            "watches": [
+                {
+                    "id": r[0],
+                    "origin": r[1],
+                    "destination": r[2],
+                    "depart_date": r[3],
+                    "return_date": r[4],
+                    "target_budget": r[5],
+                    "hotel_budget": r[6],
+                    "preferences": r[7],
+                    "is_active": bool(r[8]),
+                }
+                for r in rows
+            ]
+        }
+
+    @router.delete("/watch-price/{watch_id}")
+    async def disable_price_watch(
+        watch_id: int,
+        current_user: Dict[str, str] = Depends(get_current_user),
+    ):
+        db = get_db_conn()
+        await db.execute(
+            "UPDATE price_watches SET is_active = 0 WHERE rowid = ? AND user_id = ?",
+            (watch_id, current_user["user_id"]),
+        )
+        await db.commit()
+        return {"message": "Price watch deactivated."}
+
+    @router.post("/itinerary/email")
+    async def email_itinerary(
+        req: ItineraryExportRequest,
+        current_user: Dict[str, str] = Depends(get_current_user),
+    ):
+        db = get_db_conn()
+        async with db.execute(
+            "SELECT email FROM users WHERE user_id = ?",
+            (current_user["user_id"],),
+        ) as cur:
+            row = await cur.fetchone()
+
+        target_email = row[0] if row else current_user.get("email")
+        if not target_email:
+            raise HTTPException(status_code=400, detail="No registered email found for this user.")
+
+        await send_email_async(
+            to_email=target_email,
+            subject=f"Your VoyagerAI Itinerary: {req.trip_title}",
+            body_text=f"Hi {current_user['user_id']},\n\nHere is your saved travel itinerary:\n\n{req.itinerary_text}",
+        )
+        return {"message": f"Itinerary sent to {target_email}!"}
+
+    @router.post("/itinerary/download-pdf")
+    async def download_itinerary_pdf(
+        req: ItineraryExportRequest,
+        current_user: Dict[str, str] = Depends(get_current_user),
+    ):
+        pdf_bytes = await asyncio.to_thread(_build_pdf_bytes, req.trip_title, req.itinerary_text)
+        return StreamingResponse(
+            BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="VoyagerAI_Itinerary.pdf"'},
+        )
+
+    return router

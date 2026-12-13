@@ -1,0 +1,55 @@
+receiver_task:
+  description: >
+    Ask the user first what issues are they facing now
+    If the issue is not clear ask them more about it
+    in order to get a clear idea about the problem
+    Until and unless the problem statement is clear
+    don't finalise it and simply don't make any assumptions
+    The current question: {question}
+  expected_output: >
+    A greeting text asking the user what is their issue currently
+    Once the problem is being received inform the user
+    that the request is being processed.
+  agent: receiver
+
+processor_task:
+  description: >
+    Search for all possible outcomes regarding the problem
+    Also make a search throughout the web in order to
+    find all possible solutions for the problem
+    Make a complete of all the solutions in the form of
+    bullets that you have gathered for the mentioned problem
+    You need to provide the soultion for question: {question}
+  expected_output: >
+    A combined list in the form of bullet points with all
+    possible solutions for the problem reported.
+  agent: processor
+  context:
+   - receiver_task
+  output_file: output/report.md
+
+reviewer_task:
+  description: >
+    Review all the solutions that are being provided along with
+    the questions and from the entire list of solutions
+    only list out those solutions that are matching the
+    question
+    Don't haallucinate review each and every answer in 
+    accordance to the question and after that provide the
+    final outcome
+    Take some time but don't hurry and provide with wrong set
+    Once review is completed provide the final answers
+    in the form of bullet points.
+    Ask the user whether the output is appropriate enough
+    if user says yes then finalise it.
+    Here are the reviewing requirements: {requirements}
+  expected_output: >
+    A list of final solutions in the form of bullets 
+    which are appropraite with the problem mentioned.
+  agent: reviewer
+  context:
+   - receiver_task
+   - processor_task
+  output_file: output/final_report.md
+
+ 

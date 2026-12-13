@@ -1,0 +1,3 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/3_crew/test_chatbot/.venv/Scripts/python.exe"
+}

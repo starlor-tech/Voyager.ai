@@ -1,0 +1,133 @@
+design_task:
+  description: >
+    Take the high-level requirements and produce a strict technical design
+    for a single Python module.
+
+    HARD REQUIREMENTS:
+
+    1. Explicitly define:
+       - Class names
+       - Method names
+       - Method parameters with types
+       - Return types
+       - Internal state variables
+    2. Define exact data schemas for any dictionaries returned.
+    3. Do not use vague language like "structured data" or "should return something similar".
+    4. The design must be deterministic and implementation-ready.
+    5. The backend engineer must be able to implement the module
+       without making any design decisions.
+
+    Here are the requirements: {requirements}
+
+    IMPORTANT:
+    Only output the design in markdown format.
+  expected_output: >
+    A detailed design for the engineer, identifying the classes and functions in the module.
+  agent: engineering_lead
+  output_file: tester/{module_name}_design.md
+
+backend_coding_task:
+  description: >
+    Write a single Python module that implements the travel itinerary planning backend.
+
+    HARD REQUIREMENTS:
+
+    1. The module MUST define a class named TravelPlanner.
+    2. The class MUST expose the following public methods:
+
+       - set_trip_details(country: str, budget: float) -> None
+       - generate_itinerary() -> dict
+       - optimize_itinerary(feedback: str) -> dict
+       - export_markdown() -> str
+
+    3. The itinerary must always be returned as a dictionary in this format:
+
+       {
+         "country": str,
+         "budget": float,
+         "days": [
+            {
+              "day": int,
+              "morning": str,
+              "afternoon": str,
+              "evening": str,
+              "stay": str,
+              "food": str
+            }
+         ]
+       }
+
+    4. The module must not require user input().
+    5. The module must not start execution on import.
+    6. No external APIs required.
+    7. Code must be fully self-contained and runnable.
+    
+    If the design document conflicts with this specification,
+    this specification takes priority.
+
+    Here are the requirements: {requirements}
+
+  expected_output: >
+    A single valid Python module implementing the TravelPlanner class.
+    Output only raw Python code.
+    
+  agent: backend_engineer
+  context:
+    - design_task
+  output_file: tester/{module_name}
+
+frontend_coding_task:
+    description: >
+      Write a Gradio Blocks UI in a module app.py that demonstrates the given backend class in {module_name}.
+      Follow the official Gradio 6.x Chatbot API specification.
+      Do not assume backward compatibility with older Gradio versions.
+
+      HARD REQUIREMENTS (NON-NEGOTIABLE):
+
+      1. Use gr.Chatbot(type="messages").
+      2. Chat history MUST be a list of dictionaries with this exact schema:
+       {"role": "user" | "assistant", "content": "<string>"}
+      3. DO NOT use tuple-based chat format like (user, assistant).
+      4. DO NOT return List[Tuple[str, str]] anywhere.
+      5. All chatbot updates MUST return List[Dict[str, str]].
+      6. The app must be directly runnable.
+      7. Assume single-user state using gr.State.
+
+      If tuple-based chat format is used, the solution is INVALID.
+
+      Keep the UI simple: a demo interview-style chatbot.
+
+      Here are the requirements: {requirements}
+    expected_output: >
+      A fully runnable Gradio 6.6.0 app.py file.
+      Must strictly follow the messages format required by gr.Chatbot(type="messages").
+      Output ONLY raw Python code.
+    agent: frontend_engineer
+    context:
+      - backend_coding_task
+    output_file: tester/app.py
+
+test_task:
+    description: >
+      Write unit tests for the given backend module {module_name} and create a test_{module_name} in the same directory as the backend module.
+    expected_output: >
+      A test_{module_name} module that tests the given backend module.
+      IMPORTANT: Output ONLY the raw Python code without any markdown formatting, code block delimiters, or backticks.
+      The output should be valid Python code that can be directly saved to a file and executed.
+    agent: test_engineer
+    context:
+      - backend_coding_task
+    output_file: tester/test_{module_name}
+    
+code_review_task:
+    description: >
+      Review the code and tests for the given backend module {module_name} and provide feedback on the code and tests.
+    expected_output: >
+      A code review feedback object of type format CodeReviewFeedback. Also create a json file.
+    agent: reviewer
+    context:
+      - backend_coding_task
+      - test_task
+    output_file: tester/{module_name}_code_review.md
+    
+   
