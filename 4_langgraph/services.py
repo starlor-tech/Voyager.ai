@@ -15,8 +15,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
 
 from auth import get_current_user
 
@@ -342,6 +340,8 @@ def _build_pdf_bytes(title: str, content: str) -> bytes:
     clean_content = _normalize_pdf_text(content)
 
     try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
 
         buf = BytesIO()
         c = canvas.Canvas(buf, pagesize=A4)
