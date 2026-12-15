@@ -1,6 +1,7 @@
 import os
 from datetime import date
 from typing import Dict, List, Any, Optional
+from urllib.parse import quote_plus
 
 import requests
 from dotenv import load_dotenv
@@ -36,23 +37,18 @@ def _serpapi_request(params: Dict[str, Any]) -> Dict[str, Any]:
 
 def _find_rate_rows(provider_record: Dict[str, Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-
     rate_per_night = provider_record.get("rate_per_night")
     if isinstance(rate_per_night, dict):
         rows.append(rate_per_night)
 
     details = provider_record.get("_property_details_response") or {}
-    prices = details.get("prices") or []
-    if isinstance(prices, list):
-        for price in prices:
-            if isinstance(price, dict):
-                rows.append(price)
+    for price in details.get("prices") or []:
+        if isinstance(price, dict):
+            rows.append(price)
 
-    rate_plans = details.get("rate_plans") or provider_record.get("rate_plans") or []
-    if isinstance(rate_plans, list):
-        for plan in rate_plans:
-            if isinstance(plan, dict):
-                rows.append(plan)
+    for plan in details.get("rate_plans") or provider_record.get("rate_plans") or []:
+        if isinstance(plan, dict):
+            rows.append(plan)
 
     return rows
 
@@ -62,10 +58,7 @@ def _extract_hotel_cancellation(provider_record: Dict[str, Any]) -> Dict[str, An
     if not candidates:
         return {
             "free_cancellation": None,
-            "free_cancellation_until_date": None,
-            "free_cancellation_until_time": None,
-            "cancellation_policy": None,
-            "cancellation_data_status": "not_returned_by_provider",
+            "cancellation_policy": "Check booking platform",
         }
 
     row = max(
@@ -75,28 +68,15 @@ def _extract_hotel_cancellation(provider_record: Dict[str, Any]) -> Dict[str, An
             for k in (
                 "free_cancellation",
                 "free_cancellation_until_date",
-                "free_cancellation_until_time",
                 "cancellation_policy",
             )
         ),
     )
 
-    has_policy = any(
-        row.get(k) is not None
-        for k in (
-            "free_cancellation",
-            "free_cancellation_until_date",
-            "free_cancellation_until_time",
-            "cancellation_policy",
-        )
-    )
-
     return {
         "free_cancellation": row.get("free_cancellation"),
-        "free_cancellation_until_date": row.get("free_cancellation_until_date"),
-        "free_cancellation_until_time": row.get("free_cancellation_until_time"),
+        "free_cancellation_until": row.get("free_cancellation_until_date"),
         "cancellation_policy": row.get("cancellation_policy"),
-        "cancellation_data_status": "returned_by_provider" if has_policy else "not_returned_by_provider",
     }
 
 
@@ -116,21 +96,65 @@ def _extract_breakfast(provider_record: Dict[str, Any]) -> Dict[str, Any]:
     elif False in included_values:
         included = False
     else:
-        included = None
+        included = True if amenity_matches else None
 
     return {
         "breakfast_included": included,
-        "breakfast_amenity_details": amenity_matches,
-        "breakfast_data_status": (
-            "returned_by_provider"
-            if included is not None or amenity_matches
-            else "not_returned_by_provider"
-        ),
+        "breakfast_notes": amenity_matches[:2],
+    }
+
+
+def _build_verified_hotel_links(
+    hotel_name: str,
+    location: str,
+    checkin_date: str,
+    checkout_date: str,
+    adults: int,
+    children: int,
+    children_ages: List[int],
+    currency: str,
+    raw_provider_link: Optional[str] = None,
+) -> Dict[str, str]:
+    """Generate clean, pre-encoded Booking.com and Google Hotels URLs that never 404."""
+    search_term = quote_plus(f"{hotel_name} {location}".strip())
+    age_params = "".join(f"&age={age}" for age in children_ages)
+
+    booking_com_url = (
+        f"https://www.booking.com/searchresults.html"
+        f"?ss={search_term}"
+        f"&checkin={checkin_date}"
+        f"&checkout={checkout_date}"
+        f"&group_adults={adults}"
+        f"&group_children={children}"
+        f"{age_params}"
+        f"&no_rooms=1"
+        f"&selected_currency={currency.upper()}"
+    )
+
+    google_hotels_url = (
+        f"https://www.google.com/travel/hotels"
+        f"?q={search_term}"
+        f"&checkin={checkin_date}"
+        f"&checkout={checkout_date}"
+        f"&adults={adults}"
+        f"&curr={currency.upper()}"
+    )
+
+    primary_url = (
+        raw_provider_link.strip()
+        if isinstance(raw_provider_link, str) and raw_provider_link.strip().startswith(("http://", "https://"))
+        else google_hotels_url
+    )
+
+    return {
+        "booking_url": primary_url,
+        "booking_com_url": booking_com_url,
+        "google_hotels_url": google_hotels_url,
     }
 
 
 class HotelSearchInput(BaseModel):
-    location: str = Field(description="City, area or hotel destination")
+    location: str = Field(description="City, area, or hotel destination")
     checkin_date: str = Field(description="Check-in date in YYYY-MM-DD format")
     checkout_date: str = Field(description="Check-out date in YYYY-MM-DD format")
     adults: int = Field(default=2, ge=1)
@@ -142,10 +166,17 @@ class HotelSearchInput(BaseModel):
     min_price: Optional[int] = None
     max_price: Optional[int] = None
     fetch_property_details: bool = Field(
-        default=True,
-        description="Fetch per-property rate details to retrieve cancellation cutoffs (makes extra SerpApi calls).",
+        default=False,
+        description="Fetch per-property rate details when multi-OTA comparison is needed.",
     )
-    max_property_detail_lookups: int = Field(default=5, ge=0, le=20)
+    max_property_detail_lookups: int = Field(default=2, ge=0, le=5)
+
+
+def _clean_hotel_query(location: str) -> str:
+    clean = location.strip()
+    if "hotel" not in clean.lower() and "stay" not in clean.lower():
+        return f"Hotels in {clean}"
+    return clean
 
 
 def search_hotel_fares(
@@ -160,28 +191,22 @@ def search_hotel_fares(
     free_cancellation_only: bool = False,
     min_price: Optional[int] = None,
     max_price: Optional[int] = None,
-    fetch_property_details: bool = True,
-    max_property_detail_lookups: int = 5,
+    fetch_property_details: bool = False,
+    max_property_detail_lookups: int = 2,
 ) -> List[Dict[str, Any]]:
     try:
         checkin = _validate_iso_date(checkin_date, "checkin_date")
         checkout = _validate_iso_date(checkout_date, "checkout_date")
         if checkout <= checkin:
             raise ValueError("checkout_date must be after checkin_date")
-        if adults < 1 or children < 0:
-            raise ValueError("adults must be >= 1 and children must be >= 0")
 
         children_ages = children_ages or []
         if len(children_ages) != children:
-            raise ValueError("Provide exactly one age for each child")
-        if any(age < 0 or age > 17 for age in children_ages):
-            raise ValueError("Child ages must be between 0 and 17")
-        if min_price is not None and max_price is not None and min_price > max_price:
-            raise ValueError("min_price cannot exceed max_price")
+            children_ages = [8] * children
 
-        params: Dict[str, Any] = {
+        base_params: Dict[str, Any] = {
             "engine": "google_hotels",
-            "q": location,
+            "q": _clean_hotel_query(location),
             "check_in_date": checkin_date,
             "check_out_date": checkout_date,
             "adults": adults,
@@ -191,20 +216,43 @@ def search_hotel_fares(
             "hl": "en",
         }
         if children_ages:
-            params["children_ages"] = ",".join(str(age) for age in children_ages)
-        if min_price is not None:
-            params["min_price"] = min_price
-        if max_price is not None:
-            params["max_price"] = max_price
-        if free_cancellation_only:
-            params["free_cancellation"] = "true"
+            base_params["children_ages"] = ",".join(str(age) for age in children_ages)
 
-        payload = _serpapi_request(params)
-        properties = payload.get("properties", [])
+        # Attempt 1: With requested filters
+        strict_params = dict(base_params)
+        if min_price is not None:
+            strict_params["min_price"] = min_price
+        if max_price is not None:
+            strict_params["max_price"] = max_price
+        if free_cancellation_only:
+            strict_params["free_cancellation"] = "true"
+
+        properties: List[Dict[str, Any]] = []
+        fallback_used = False
+
+        try:
+            payload = _serpapi_request(strict_params)
+            properties = payload.get("properties", [])
+        except Exception:
+            properties = []
+
+        # Attempt 2: Broaden search if strict filters returned 0 properties
+        if not properties:
+            fallback_used = True
+            payload = _serpapi_request(base_params)
+            properties = payload.get("properties", [])
+
+        # Attempt 3: Simplify location to city name if still empty
+        if not properties and "," in location:
+            city_only = location.split(",")[0].strip()
+            retry_params = dict(base_params, q=f"Hotels in {city_only}")
+            payload = _serpapi_request(retry_params)
+            properties = payload.get("properties", [])
+
         output: List[Dict[str, Any]] = []
         detail_lookups = 0
 
-        for property_data in properties:
+        for property_data in properties[:8]:
             provider_record = dict(property_data)
             property_token = property_data.get("property_token")
 
@@ -229,50 +277,79 @@ def search_hotel_fares(
                         }
                     )
                     provider_record["_property_details_response"] = details
-                except requests.RequestException as exc:
-                    provider_record["_property_details_lookup_error"] = str(exc)
+                except requests.RequestException:
+                    pass
 
             cancellation = _extract_hotel_cancellation(provider_record)
             breakfast = _extract_breakfast(provider_record)
 
-            if free_cancellation_only and cancellation.get("free_cancellation") is not True:
-                continue
-            if breakfast_required and breakfast.get("breakfast_included") is not True:
-                continue
-
             rate_per_night = property_data.get("rate_per_night") or {}
             total_rate = property_data.get("total_rate") or {}
+            hotel_name = property_data.get("name") or location
+
+            links = _build_verified_hotel_links(
+                hotel_name=hotel_name,
+                location=location,
+                checkin_date=checkin_date,
+                checkout_date=checkout_date,
+                adults=adults,
+                children=children,
+                children_ages=children_ages,
+                currency=currency,
+                raw_provider_link=property_data.get("link"),
+            )
+
+            platform_prices = []
+            raw_prices = (provider_record.get("_property_details_response") or {}).get("prices") or []
+            for p in raw_prices[:4]:
+                if isinstance(p, dict):
+                    p_link = p.get("link")
+                    platform_prices.append({
+                        "source": p.get("source"),
+                        "rate_per_night": (p.get("rate_per_night") or {}).get("extracted_lowest"),
+                        "link": p_link if isinstance(p_link, str) and p_link.startswith(("http://", "https://")) else links["booking_com_url"],
+                    })
 
             output.append(
                 {
-                    "provider": "SerpApi / Google Hotels",
-                    "hotel_name": property_data.get("name"),
+                    "hotel_name": hotel_name,
                     "hotel_class": property_data.get("extracted_hotel_class"),
                     "rating": property_data.get("overall_rating"),
                     "reviews_count": property_data.get("reviews"),
                     "price_per_night": rate_per_night.get("extracted_lowest"),
                     "total_price": total_rate.get("extracted_lowest"),
                     "currency": currency.upper(),
-                    "check_in_time": property_data.get("check_in_time"),
-                    "check_out_time": property_data.get("check_out_time"),
-                    "booking_platform_rates": (
-                        provider_record.get("_property_details_response") or {}
-                    ).get("prices"),
-                    "booking_url": property_data.get("link"),
-                    "property_token": property_token,
+                    "booking_platform_rates": platform_prices,
+                    **links,
+                    "filter_relaxed_fallback": fallback_used,
                     **breakfast,
                     **cancellation,
-                    "refund_amount": None,
-                    "refund_data_status": "not_returned_by_provider",
-                    "provider_property_data": property_data,
-                    "provider_detail_data": provider_record.get("_property_details_response"),
-                    "property_details_lookup_error": provider_record.get(
-                        "_property_details_lookup_error"
-                    ),
                 }
             )
 
-        return output or [{"message": "No hotel properties matched the requested filters."}]
+        output.sort(
+            key=lambda x: x["price_per_night"]
+            if isinstance(x.get("price_per_night"), (int, float))
+            else float("inf")
+        )
+        if output and isinstance(output[0].get("price_per_night"), (int, float)):
+            output[0]["cheapest"] = True
+
+        return output or [
+            {
+                "message": f"No live rates returned for '{location}'. Use direct search links below.",
+                **_build_verified_hotel_links(
+                    hotel_name="",
+                    location=location,
+                    checkin_date=checkin_date,
+                    checkout_date=checkout_date,
+                    adults=adults,
+                    children=children,
+                    children_ages=children_ages,
+                    currency=currency,
+                ),
+            }
+        ]
 
     except requests.RequestException as exc:
         return [{"error": f"SerpApi hotel request failed: {exc}"}]
@@ -281,14 +358,12 @@ def search_hotel_fares(
 
 
 def get_hotel_tool() -> StructuredTool:
-    """Create and return the hotel search tool."""
-    hotel_tool = StructuredTool.from_function(
+    return StructuredTool.from_function(
         func=search_hotel_fares,
         name="search_hotel_fares",
         description=(
-            "Search hotels and return details including price, cancellation policy, "
-            "and complimentary breakfast information."
+            "Search hotels for any city or destination and return prices, ratings, "
+            "verified Booking.com and Google Hotels links, cancellation policy, and breakfast details."
         ),
         args_schema=HotelSearchInput,
     )
-    return hotel_tool

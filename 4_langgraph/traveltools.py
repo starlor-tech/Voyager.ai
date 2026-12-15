@@ -30,6 +30,12 @@ TRAVELTIME_ROUTES_URL = "https://api.traveltimeapp.com/v4/routes"
 GEOAPIFY_PLACES_URL = "https://api.geoapify.com/v2/places"
 GEOAPIFY_GEOCODING_URL = "https://api.geoapify.com/v1/geocode/search"
 
+OVERPASS_ENDPOINTS = [
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+]
+
 # ============================================================
 # SEARCH TOOL
 # ============================================================
@@ -453,6 +459,62 @@ def _estimate_local_fare_inr(distance_km: float) -> str:
     cab_fare = max(80, round(60 + distance_km * 18))
     return f"Auto/E-rickshaw: ~₹{auto_fare} | App Cab: ~₹{cab_fare}"
 
+def _fetch_overpass_places(lat: float, lng: float, radius_m: int, kind: str) -> List[Dict[str, Any]]:
+    """Free, no-API-key OpenStreetMap Overpass fallback with automatic mirror rotation."""
+    if kind == "food":
+        tag_filter = 'nwr["amenity"~"restaurant|cafe|fast_food"]["name"]'
+    else:
+        tag_filter = 'nwr["tourism"~"attraction|museum|viewpoint|monument"]["name"]'
+
+    query = f"""
+    [out:json][timeout:12];
+    (
+      {tag_filter}(around:{radius_m},{lat},{lng});
+    );
+    out center 15;
+    """
+    headers = {"User-Agent": "VoyagerAI-TravelPlanner/1.0"}
+
+    for endpoint in OVERPASS_ENDPOINTS:
+        try:
+            resp = requests.post(endpoint, data={"data": query}, headers=headers, timeout=15)
+            if not resp.ok:
+                continue
+            elements = resp.json().get("elements", [])
+            items: List[Dict[str, Any]] = []
+            seen = set()
+            for el in elements:
+                tags = el.get("tags", {})
+                name = (tags.get("name") or "").strip()
+                if not name or name.lower() in seen:
+                    continue
+                p_lat = el.get("lat") or (el.get("center") or {}).get("lat")
+                p_lng = el.get("lon") or (el.get("center") or {}).get("lon")
+                if p_lat is None or p_lng is None:
+                    continue
+                seen.add(name.lower())
+                route = _estimate_fallback_route(lat, lng, float(p_lat), float(p_lng), "driving")
+                dist_km = route["distance_km"]
+                addr_parts = [tags.get("addr:street"), tags.get("addr:suburb"), tags.get("addr:city")]
+                addr = ", ".join(p for p in addr_parts if p) or f"Near ({round(float(p_lat), 4)}, {round(float(p_lng), 4)})"
+                items.append({
+                    "name": name,
+                    "address": addr,
+                    "distance_km": dist_km,
+                    "travel_time_mins": route["duration_minutes"],
+                    "estimated_local_fare": _estimate_local_fare_inr(dist_km),
+                    "map_url": f"https://www.google.com/maps/search/?api=1&query={requests.utils.quote(name + ' ' + addr)}",
+                })
+            if items:
+                items.sort(key=lambda x: x["distance_km"])
+                return items[:6]
+        except Exception:
+            continue
+
+    return []
+
+
+
 def discover_nearby_food_and_attractions(
     location: str,
     radius_m: int = 10000,
@@ -478,59 +540,78 @@ def discover_nearby_food_and_attractions(
         lat, lng = geo["lat"], geo["lng"]
         resolved_name = geo.get("formatted", location)
 
-    def _fetch_category(categories: str) -> List[Dict[str, Any]]:
+    def _fetch_geoapify(categories: str, search_radius: int) -> List[Dict[str, Any]]:
         if not GEOAPIFY_API_KEY:
             return []
-        resp = requests.get(
-            GEOAPIFY_PLACES_URL,
-            params={
-                "categories": categories,
-                "filter": f"circle:{lng},{lat},{radius_m}",
-                "bias": f"proximity:{lng},{lat}",
-                "limit": 12,
-                "apiKey": GEOAPIFY_API_KEY,
-            },
-            timeout=15,
-        )
-        if not resp.ok:
+        try:
+            resp = requests.get(
+                GEOAPIFY_PLACES_URL,
+                params={
+                    "categories": categories,
+                    "filter": f"circle:{lng},{lat},{search_radius}",
+                    "bias": f"proximity:{lng},{lat}",
+                    "limit": 15,
+                    "apiKey": GEOAPIFY_API_KEY,
+                },
+                timeout=15,
+            )
+            if not resp.ok:
+                return []
+            items = []
+            seen = set()
+            for feat in resp.json().get("features", []):
+                props = feat.get("properties", {})
+                coords = feat.get("geometry", {}).get("coordinates", [])
+                name = (props.get("name") or "").strip()
+                if not name or name.lower() in seen or len(coords) < 2:
+                    continue
+                seen.add(name.lower())
+                p_lng, p_lat = coords[0], coords[1]
+                route = _estimate_fallback_route(lat, lng, p_lat, p_lng, "driving")
+                dist_km = route["distance_km"]
+                addr = props.get("formatted", resolved_name)
+                items.append({
+                    "name": name,
+                    "address": addr,
+                    "distance_km": dist_km,
+                    "travel_time_mins": route["duration_minutes"],
+                    "estimated_local_fare": _estimate_local_fare_inr(dist_km),
+                    "map_url": f"https://www.google.com/maps/search/?api=1&query={requests.utils.quote(name + ' ' + addr)}",
+                })
+                if len(items) >= 6:
+                    break
+            return items
+        except Exception:
             return []
 
-        items = []
-        seen_names = set()
-        for feat in resp.json().get("features", []):
-            props = feat.get("properties", {})
-            coords = feat.get("geometry", {}).get("coordinates", [])
-            name = (props.get("name") or "").strip()
-            if not name or name.lower() in seen_names or len(coords) < 2:
-                continue
-            seen_names.add(name.lower())
+    expanded_radius = max(radius_m, 250000)
 
-            p_lng, p_lat = coords[0], coords[1]
-            route = _estimate_fallback_route(lat, lng, p_lat, p_lng, "driving")
-            dist_km = route["distance_km"]
-            items.append({
-                "name": name,
-                "address": props.get("formatted", "Address unavailable"),
-                "distance_km": dist_km,
-                "travel_time_mins": route["duration_minutes"],
-                "estimated_local_fare": _estimate_local_fare_inr(dist_km),
-                "categories": props.get("categories", [])[:3],
-            })
-            if len(items) >= 6:
-                break
-        return items
+    food_spots = _fetch_geoapify("catering.restaurant,catering.cafe", radius_m)
+    if len(food_spots) < 3:
+        food_spots = _fetch_geoapify("catering.restaurant,catering.cafe", expanded_radius)
+    if not food_spots:
+        food_spots = _fetch_overpass_places(lat, lng, expanded_radius, "food")
 
-    food_spots = _fetch_category("catering.restaurant,catering.cafe")
-    attractions = _fetch_category("tourism.attraction,tourism.sights,entertainment.museum")
+    attractions = _fetch_geoapify("tourism.attraction,tourism.sights,entertainment.museum", radius_m)
+    if len(attractions) < 3:
+        attractions = _fetch_geoapify("tourism.attraction,tourism.sights,entertainment.museum", expanded_radius)
+    if not attractions:
+        attractions = _fetch_overpass_places(lat, lng, expanded_radius, "attraction")
+
+    # Final fallback via Google Serper if both Geoapify and Overpass return empty
+    if not food_spots:
+        food_spots = [{"summary": serper.run(f"best famous local food restaurants near {resolved_name}")}]
+    if not attractions:
+        attractions = [{"summary": serper.run(f"top tourist attractions places to visit near {resolved_name}")}]
 
     return {
         "starting_point": resolved_name,
         "coordinates": {"lat": lat, "lng": lng},
-        "radius_km": round(radius_m / 1000, 1),
+        "radius_km": round(expanded_radius / 1000, 1),
         "food_spots": food_spots,
         "tourist_attractions": attractions,
     }
-
+    
 geocode_tool = StructuredTool.from_function(
     func=geocode_address,
     name="geocode_address",

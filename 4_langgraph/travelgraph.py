@@ -395,10 +395,9 @@ AVAILABLE TOOLS:
 {available_tools}
 
 WORKFLOW & RULES FOR NEARBY DISCOVERY:
-1. Convert the user's starting landmark/station into coordinates using `geocode_address` (if a long station name fails, retry with the simpler city + landmark name, e.g., "Charbagh, Lucknow").
-2. Call `search_nearby_places` for local food/restaurants AND `search_nearby_places` for tourist attractions/landmarks within the requested radius.
-3. Use `get_travel_info` (or distances returned by nearby search) to provide exact distance in km, estimated driving/auto/metro travel time, and typical local auto/cab fare for each spot.
-4. Present 4-6 famous local food spots and 4-6 top tourist attractions clearly. Never invent distances or prices.
+1. Call `discover_nearby_food_and_attractions(location=..., radius_m=...)` ONCE using the user's starting landmark, station, or coordinates.
+2. Present the returned `food_spots` and `tourist_attractions` clearly with exact `distance_km`, `travel_time_mins`, `estimated_local_fare`, and `[View on Map](map_url)`.
+3. Never return an empty response—summarize all places returned by the tool.
 
 OUTPUT FORMAT (use these exact Markdown headings):
 ## 1. Starting Point & Local Transit Overview
@@ -425,6 +424,7 @@ WORKFLOW & RULES:
 4. For local discovery/attractions/food, use `geocode_address`, `search_nearby_places`, and `get_travel_info` (include 5-8 spots with exact distance and travel time).
 5. Sum Transport + Hotel + Local Transit/Food. If over budget, propose realistic budget-fitting adjustments.
 6. Never invent prices, schedules, or URLs. State platform/source for every price. Do not repeat identical tool calls.
+- ONLY output URLs that appear verbatim in tool outputs (`booking_url`, `booking_com_url`, `map_url`, or `link`). NEVER guess, shorten, or construct URLs yourself.
 
 OUTPUT FORMAT (use these exact Markdown headings):
 ## 1. Trip Summary & Budget Breakdown
