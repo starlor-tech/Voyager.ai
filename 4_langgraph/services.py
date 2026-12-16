@@ -8,17 +8,34 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from io import BytesIO
 from typing import Callable, Optional, Dict, Any
+from urllib.parse import urlparse
 
 import aiosqlite
 import requests
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-
 
 from auth import get_current_user
 
 _monitor_task: Optional[asyncio.Task] = None
+
+ALLOWED_AFFILIATE_HOSTS = (
+    "booking.com",
+    "agoda.com",
+    "trip.com",
+    "expedia.com",
+    "expedia.co.in",
+    "viator.com",
+    "klook.com",
+    "yesim.app",
+    "kiwitaxi.com",
+    "localrent.com",
+    "welcomepickups.com",
+    "tiqets.com",
+    "google.com",
+
+)
 
 
 # --------------------------------------------------
@@ -94,6 +111,75 @@ async def send_email_async(
 
 
 # --------------------------------------------------
+# TRAVELPAYOUTS AFFILIATE LINK RESOLVER
+# --------------------------------------------------
+
+def _inject_affiliate_params_sync(raw_url: str, sub_id: str = "voyagerai") -> tuple[str, str]:
+    """
+    Converts supported travel brand URLs into tracked Travelpayouts partner links
+    via the Partner Links API. Falls back cleanly to raw_url if pending approval.
+    """
+    parsed = urlparse(raw_url)
+    host = parsed.netloc.lower()
+
+    partner = "other"
+    brand_map = {
+        "booking.com": "booking",
+        "agoda.com": "agoda",
+        "trip.com": "trip",
+        "expedia": "expedia",
+        "viator.com": "viator",
+        "klook.com": "klook",
+        "yesim.app": "yesim",
+        "kiwitaxi.com": "kiwitaxi",
+        "localrent.com": "localrent",
+        "welcomepickups.com": "welcomepickups",
+        "tiqets.com": "tiqets",
+    }
+    for domain_key, label in brand_map.items():
+        if domain_key in host:
+            partner = label
+            break
+    if partner == "other" and "google.com" in host:
+        partner = "google_hotels"
+
+    tp_token = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip()
+    tp_marker = os.getenv("TRAVELPAYOUTS_MARKER", "").strip()
+    tp_trs = os.getenv("TRAVELPAYOUTS_TRS", "").strip()
+
+    clean_sub_id = re.sub(r"[^A-Za-z0-9_]", "_", sub_id or "voyagerai")[:64]
+
+    if tp_token and tp_marker and tp_trs and partner not in ("other", "google_hotels"):
+        try:
+            resp = requests.post(
+                "https://api.travelpayouts.com/links/v1/create",
+                headers={
+                    "X-Access-Token": tp_token,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "trs": int(tp_trs),
+                    "marker": int(tp_marker),
+                    "shorten": False,
+                    "links": [{"url": raw_url, "sub_id": clean_sub_id}],
+                },
+                timeout=4,
+            )
+            if resp.ok:
+                links = resp.json().get("result", {}).get("links", [])
+                if links and links[0].get("code") == "success" and links[0].get("partner_url"):
+                    return links[0]["partner_url"], partner
+        except Exception as err:
+            print(f"[AffiliateRedirect] Travelpayouts API fallback ({partner}): {err}")
+
+    return raw_url, partner
+
+
+async def resolve_affiliate_url_async(raw_url: str, sub_id: str = "voyagerai") -> tuple[str, str]:
+    return await asyncio.to_thread(_inject_affiliate_params_sync, raw_url, sub_id)
+
+
+# --------------------------------------------------
 # DATABASE TABLES & MIGRATIONS
 # --------------------------------------------------
 
@@ -113,6 +199,17 @@ async def init_service_tables(db_conn: aiosqlite.Connection):
             last_checked_at REAL,
             last_notified_at REAL,
             is_active INTEGER DEFAULT 1,
+            created_at REAL NOT NULL
+        )
+    """)
+    await db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS affiliate_clicks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            partner TEXT NOT NULL,
+            destination_url TEXT NOT NULL,
+            partner_url TEXT NOT NULL,
+            source_feature TEXT DEFAULT 'web_search',
             created_at REAL NOT NULL
         )
     """)
@@ -448,6 +545,38 @@ class ItineraryExportRequest(BaseModel):
 
 def register_service_routes(get_db_conn: Callable[[], Optional[aiosqlite.Connection]]) -> APIRouter:
     router = APIRouter(tags=["Travel Services"])
+
+    @router.get("/go/book")
+    async def affiliate_booking_redirect(
+        url: str = Query(..., description="Target hotel/flight/activity booking URL"),
+        source: str = Query("web_search", description="Feature where link was clicked"),
+        user_id: Optional[str] = Query(None),
+    ):
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+
+        if parsed.scheme not in ("http", "https") or not any(h in host for h in ALLOWED_AFFILIATE_HOSTS):
+            raise HTTPException(status_code=400, detail="Unsupported booking destination URL.")
+
+        partner_url, partner = await resolve_affiliate_url_async(url, sub_id=source)
+
+        db = get_db_conn()
+        if db is not None:
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO affiliate_clicks (
+                        user_id, partner, destination_url, partner_url, source_feature, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, partner, url, partner_url, source, time.time()),
+                )
+                await db.commit()
+            except Exception as err:
+                print(f"[AffiliateRedirect] Click log error: {err}")
+
+        return RedirectResponse(url=partner_url, status_code=302)
 
     @router.post("/watch-price")
     async def create_price_watch(

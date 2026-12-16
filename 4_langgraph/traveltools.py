@@ -2,6 +2,7 @@ import os
 import requests
 from datetime import datetime, timezone
 from typing import Dict, List, Any
+from urllib.parse import quote_plus, urlencode
 import math
 
 from dotenv import load_dotenv
@@ -24,6 +25,7 @@ load_dotenv(override=True)
 TRAVELTIME_APP_ID = os.getenv("TRAVELTIME_ID")
 TRAVELTIME_API = os.getenv("TRAVELTIME_API_KEY")
 GEOAPIFY_API_KEY = os.getenv("GEOAPIFY_API_KEY")
+BACKEND_PUBLIC_URL = os.getenv("BACKEND_PUBLIC_URL", "https://voyager-ai-8rg7.onrender.com").rstrip("/")
 
 TRAVELTIME_GEOCODING_URL = "https://api.traveltimeapp.com/v4/geocoding/search"
 TRAVELTIME_ROUTES_URL = "https://api.traveltimeapp.com/v4/routes"
@@ -35,6 +37,41 @@ OVERPASS_ENDPOINTS = [
     "https://overpass-api.de/api/interpreter",
     "https://maps.vk.com/osm/tools/overpass/api/interpreter",
 ]
+
+CURRENCY_SYMBOLS = {
+    "INR": "₹",
+    "USD": "$",
+    "GBP": "£",
+    "AED": "AED ",
+    "SGD": "S$",
+    "EUR": "€",
+    "AUD": "A$",
+    "CAD": "C$",
+    "JPY": "¥",
+    "THB": "฿",
+    "MYR": "RM ",
+    "SAR": "SAR ",
+}
+
+
+def _wrap_affiliate_url(raw_url: str, source: str = "travel_tool") -> str:
+    """Routes outbound booking URLs through /go/book for SQLite click logging and Travelpayouts conversion."""
+    qs = urlencode({"url": raw_url, "source": source})
+    return f"{BACKEND_PUBLIC_URL}/go/book?{qs}"
+
+
+def _format_amount_from_inr(amount_inr: float, currency: str = "INR") -> str:
+    code = (currency or "INR").upper().strip()
+    symbol = CURRENCY_SYMBOLS.get(code, f"{code} ")
+    if code == "INR":
+        return f"₹{round(amount_inr):,}"
+    try:
+        from currency_utils import convert_from_inr
+        val = convert_from_inr(amount_inr, code)
+    except Exception:
+        val = round(amount_inr * 0.0118, 2)
+    return f"{symbol}{val:,.0f}" if code == "JPY" else f"{symbol}{val:,.2f}"
+
 
 # ============================================================
 # SEARCH TOOL
@@ -100,6 +137,7 @@ class TravelInfoInput(BaseModel):
         )
     )
 
+
 class DiscoverNearbyInput(BaseModel):
     location: str = Field(
         description="Landmark, station, airport, address, or 'lat, lng' coordinates."
@@ -108,6 +146,25 @@ class DiscoverNearbyInput(BaseModel):
         default=10000,
         description="Search radius in meters (default 10000m = 10km)."
     )
+    currency: str = Field(
+        default="INR",
+        description="Traveler's preferred 3-letter ISO currency code (e.g. INR, USD, EUR, GBP, AED, SGD)."
+    )
+
+
+class TripAddonsInput(BaseModel):
+    destination: str = Field(
+        description="Destination city or region (e.g., 'Goa', 'Dubai', 'Bangkok', 'Paris')."
+    )
+    country: str = Field(
+        default="",
+        description="Destination country name for eSIM & local transfer routing (e.g., 'Thailand', 'UAE')."
+    )
+    is_international: bool = Field(
+        default=False,
+        description="True if the traveler is crossing an international border and needs a travel eSIM."
+    )
+
 
 def validate_api_keys():
     """Check whether required API keys are configured."""
@@ -135,7 +192,7 @@ def get_traveltime_headers():
 
 
 # ============================================================
-# GEOCODING (WITH AUTOMATIC GEOAPIFY FALLBACK)
+# GEOCODING (WITH AUTOMATIC GEOAPIFY & NOMINATIM FALLBACKS)
 # ============================================================
 
 def _geocode_via_geoapify(address: str) -> Dict[str, Any]:
@@ -165,6 +222,7 @@ def _geocode_via_geoapify(address: str) -> Dict[str, Any]:
         "formatted": props.get("formatted", address),
     }
 
+
 def _geocode_via_nominatim(address: str) -> Dict[str, Any]:
     response = requests.get(
         "https://nominatim.openstreetmap.org/search",
@@ -182,6 +240,7 @@ def _geocode_via_nominatim(address: str) -> Dict[str, Any]:
         "formatted": results[0].get("display_name", address),
     }
 
+
 def geocode_address(address: str) -> Dict:
     """
     Convert an address or place name into latitude and longitude.
@@ -190,7 +249,6 @@ def geocode_address(address: str) -> Dict:
     if not address or not address.strip():
         return {"error": "Address cannot be empty.", "lat": None, "lng": None}
 
-    # 1. Try TravelTime Geocoding
     if TRAVELTIME_APP_ID and TRAVELTIME_API:
         try:
             response = requests.get(
@@ -214,7 +272,6 @@ def geocode_address(address: str) -> Dict:
         except Exception:
             pass
 
-    # 2. Try Geoapify Geocoding
     if GEOAPIFY_API_KEY:
         try:
             res = _geocode_via_geoapify(address.strip())
@@ -223,11 +280,11 @@ def geocode_address(address: str) -> Dict:
         except Exception:
             pass
 
-    # 3. Fallback to Nominatim so geocoding never blocks nearby searches
     try:
         return _geocode_via_nominatim(address.strip())
     except Exception as e:
         return {"error": str(e), "lat": None, "lng": None}
+
 
 # ============================================================
 # NEARBY PLACES SEARCH
@@ -352,8 +409,9 @@ def search_nearby_places(
 
 
 # ============================================================
-# TRAVEL TIME AND DISTANCE (FIXED destination_lat / destination_lng)
+# TRAVEL TIME AND DISTANCE
 # ============================================================
+
 def _estimate_fallback_route(
     origin_lat: float,
     origin_lng: float,
@@ -384,6 +442,7 @@ def _estimate_fallback_route(
         "traffic_status": "Estimated road distance and local city travel duration.",
         "summary": f"{transport_type.replace('_', ' ')} route (~{road_km} km, ~{duration_min} mins)",
     }
+
 
 def get_travel_info(
     origin_lat: float,
@@ -451,15 +510,100 @@ def get_travel_info(
     return _estimate_fallback_route(
         origin_lat, origin_lng, destination_lat, destination_lng, transport_type
     )
+
+
+# ============================================================
+# WHITELISTED PARTNER BOOKING LINKS (SIGHTSEEING, CABS, ESIM)
+# ============================================================
+
+def get_trip_experiences_transfers_and_esim(
+    destination: str,
+    country: str = "",
+    is_international: bool = False,
+) -> Dict[str, Any]:
+    """
+    Generates tracked Travelpayouts affiliate links for whitelisted partners:
+    - Klook (sightseeing tours, day trips & activities)
+    - Tiqets (museums, monuments & skip-the-line attraction tickets)
+    - Kiwitaxi & Welcome Pickups (airport transfers & private cabs)
+    - Localrent (self-drive car rentals)
+    - Yesim (international travel eSIM mobile data plans)
+    """
+    clean_dest = destination.strip()
+    dest_q = quote_plus(clean_dest)
+    country_slug = country.strip().lower().replace(" ", "-") if country.strip() else ""
+
+    yesim_raw = (
+        f"https://yesim.app/country/{country_slug}/"
+        if country_slug
+        else "https://yesim.app/"
+    )
+
+    partner_links = {
+        "klook_sightseeing": _wrap_affiliate_url(
+            f"https://www.klook.com/search/result/?query={dest_q}",
+            source="sightseeing_klook",
+        ),
+        "tiqets_attractions": _wrap_affiliate_url(
+            f"https://www.tiqets.com/en/search/?q={dest_q}",
+            source="sightseeing_tiqets",
+        ),
+        "kiwitaxi_airport_cab": _wrap_affiliate_url(
+            f"https://kiwitaxi.com/en/search?to={dest_q}",
+            source="transfer_kiwitaxi",
+        ),
+        "welcome_pickups_transfer": _wrap_affiliate_url(
+            "https://www.welcomepickups.com/",
+            source="transfer_welcomepickups",
+        ),
+        "localrent_car_rental": _wrap_affiliate_url(
+            "https://localrent.com/en/",
+            source="car_localrent",
+        ),
+        "yesim_travel_esim": _wrap_affiliate_url(
+            yesim_raw,
+            source="esim_yesim",
+        ),
+    }
+
+    markdown_summary = (
+        f"### Sightseeing, Airport Transfers & Travel eSIM for {clean_dest}\n"
+        f"- **Tours, Activities & Day Trips (Klook):** [Explore {clean_dest} Tours on Klook]({partner_links['klook_sightseeing']})\n"
+        f"- **Museums & Skip-the-Line Tickets (Tiqets):** [Book Attraction Tickets on Tiqets]({partner_links['tiqets_attractions']})\n"
+        f"- **Airport Transfer & Private Cab (Kiwitaxi):** [Book Airport Transfer to {clean_dest}]({partner_links['kiwitaxi_airport_cab']})\n"
+        f"- **Chauffeur City Pickup (Welcome Pickups):** [Schedule Welcome Pickup]({partner_links['welcome_pickups_transfer']})\n"
+        f"- **Self-Drive Car Rental (Localrent):** [Compare Local Rental Cars]({partner_links['localrent_car_rental']})\n"
+        f"- **Travel eSIM Data Plan (Yesim):** [Get Instant eSIM for {country or clean_dest}]({partner_links['yesim_travel_esim']})"
+    )
+
+    return {
+        "destination": clean_dest,
+        "country": country,
+        "is_international": is_international,
+        "booking_links": partner_links,
+        "formatted_recommendations": markdown_summary,
+    }
+
+
 # ============================================================
 # LANGCHAIN STRUCTURED TOOLS
 # ============================================================
-def _estimate_local_fare_inr(distance_km: float) -> str:
-    auto_fare = max(30, round(25 + distance_km * 12))
-    cab_fare = max(80, round(60 + distance_km * 18))
-    return f"Auto/E-rickshaw: ~₹{auto_fare} | App Cab: ~₹{cab_fare}"
 
-def _fetch_overpass_places(lat: float, lng: float, radius_m: int, kind: str) -> List[Dict[str, Any]]:
+def _estimate_local_fare(distance_km: float, currency: str = "INR") -> str:
+    auto_fare_inr = max(30, round(25 + distance_km * 12))
+    cab_fare_inr = max(80, round(60 + distance_km * 18))
+    auto_str = _format_amount_from_inr(auto_fare_inr, currency)
+    cab_str = _format_amount_from_inr(cab_fare_inr, currency)
+    return f"Local Transit/Auto: ~{auto_str} | App Cab: ~{cab_str}"
+
+
+def _fetch_overpass_places(
+    lat: float,
+    lng: float,
+    radius_m: int,
+    kind: str,
+    currency: str = "INR",
+) -> List[Dict[str, Any]]:
     """Free, no-API-key OpenStreetMap Overpass fallback with automatic mirror rotation."""
     if kind == "food":
         tag_filter = 'nwr["amenity"~"restaurant|cafe|fast_food"]["name"]'
@@ -497,13 +641,19 @@ def _fetch_overpass_places(lat: float, lng: float, radius_m: int, kind: str) -> 
                 dist_km = route["distance_km"]
                 addr_parts = [tags.get("addr:street"), tags.get("addr:suburb"), tags.get("addr:city")]
                 addr = ", ".join(p for p in addr_parts if p) or f"Near ({round(float(p_lat), 4)}, {round(float(p_lng), 4)})"
+                ticket_url = (
+                    _wrap_affiliate_url(f"https://www.tiqets.com/en/search/?q={quote_plus(name)}", "nearby_tiqets")
+                    if kind != "food"
+                    else None
+                )
                 items.append({
                     "name": name,
                     "address": addr,
                     "distance_km": dist_km,
                     "travel_time_mins": route["duration_minutes"],
-                    "estimated_local_fare": _estimate_local_fare_inr(dist_km),
+                    "estimated_local_fare": _estimate_local_fare(dist_km, currency),
                     "map_url": f"https://www.google.com/maps/search/?api=1&query={requests.utils.quote(name + ' ' + addr)}",
+                    **({"book_tickets_url": ticket_url} if ticket_url else {}),
                 })
             if items:
                 items.sort(key=lambda x: x["distance_km"])
@@ -514,17 +664,17 @@ def _fetch_overpass_places(lat: float, lng: float, radius_m: int, kind: str) -> 
     return []
 
 
-
 def discover_nearby_food_and_attractions(
     location: str,
     radius_m: int = 10000,
+    currency: str = "INR",
 ) -> Dict[str, Any]:
     """
     One-step nearby discovery: geocodes the starting location, fetches top 6 local
-    food spots and top 6 tourist attractions via Geoapify, and computes exact
-    distance (km), travel duration (mins), and typical local transit fares.
+    food spots and top 6 tourist attractions via Geoapify, computes exact distance (km),
+    travel duration (mins), and local transit fares in the traveler's currency, and attaches
+    tracked Klook/Tiqets/Kiwitaxi booking links.
     """
-    # 1. Resolve coordinates (supports "lat, lng" directly or place name)
     lat, lng, resolved_name = None, None, location
     parts = [p.strip() for p in location.split(",")]
     if len(parts) == 2:
@@ -540,7 +690,7 @@ def discover_nearby_food_and_attractions(
         lat, lng = geo["lat"], geo["lng"]
         resolved_name = geo.get("formatted", location)
 
-    def _fetch_geoapify(categories: str, search_radius: int) -> List[Dict[str, Any]]:
+    def _fetch_geoapify(categories: str, search_radius: int, is_attraction: bool = False) -> List[Dict[str, Any]]:
         if not GEOAPIFY_API_KEY:
             return []
         try:
@@ -570,14 +720,20 @@ def discover_nearby_food_and_attractions(
                 route = _estimate_fallback_route(lat, lng, p_lat, p_lng, "driving")
                 dist_km = route["distance_km"]
                 addr = props.get("formatted", resolved_name)
-                items.append({
+                item: Dict[str, Any] = {
                     "name": name,
                     "address": addr,
                     "distance_km": dist_km,
                     "travel_time_mins": route["duration_minutes"],
-                    "estimated_local_fare": _estimate_local_fare_inr(dist_km),
+                    "estimated_local_fare": _estimate_local_fare(dist_km, currency),
                     "map_url": f"https://www.google.com/maps/search/?api=1&query={requests.utils.quote(name + ' ' + addr)}",
-                })
+                }
+                if is_attraction:
+                    item["book_tickets_url"] = _wrap_affiliate_url(
+                        f"https://www.tiqets.com/en/search/?q={quote_plus(name)}",
+                        source="nearby_tiqets",
+                    )
+                items.append(item)
                 if len(items) >= 6:
                     break
             return items
@@ -586,32 +742,36 @@ def discover_nearby_food_and_attractions(
 
     expanded_radius = max(radius_m, 250000)
 
-    food_spots = _fetch_geoapify("catering.restaurant,catering.cafe", radius_m)
+    food_spots = _fetch_geoapify("catering.restaurant,catering.cafe", radius_m, is_attraction=False)
     if len(food_spots) < 3:
-        food_spots = _fetch_geoapify("catering.restaurant,catering.cafe", expanded_radius)
+        food_spots = _fetch_geoapify("catering.restaurant,catering.cafe", expanded_radius, is_attraction=False)
     if not food_spots:
-        food_spots = _fetch_overpass_places(lat, lng, expanded_radius, "food")
+        food_spots = _fetch_overpass_places(lat, lng, expanded_radius, "food", currency=currency)
 
-    attractions = _fetch_geoapify("tourism.attraction,tourism.sights,entertainment.museum", radius_m)
+    attractions = _fetch_geoapify("tourism.attraction,tourism.sights,entertainment.museum", radius_m, is_attraction=True)
     if len(attractions) < 3:
-        attractions = _fetch_geoapify("tourism.attraction,tourism.sights,entertainment.museum", expanded_radius)
+        attractions = _fetch_geoapify("tourism.attraction,tourism.sights,entertainment.museum", expanded_radius, is_attraction=True)
     if not attractions:
-        attractions = _fetch_overpass_places(lat, lng, expanded_radius, "attraction")
+        attractions = _fetch_overpass_places(lat, lng, expanded_radius, "attraction", currency=currency)
 
-    # Final fallback via Google Serper if both Geoapify and Overpass return empty
     if not food_spots:
         food_spots = [{"summary": serper.run(f"best famous local food restaurants near {resolved_name}")}]
     if not attractions:
         attractions = [{"summary": serper.run(f"top tourist attractions places to visit near {resolved_name}")}]
 
+    addons = get_trip_experiences_transfers_and_esim(destination=resolved_name)
+
     return {
         "starting_point": resolved_name,
         "coordinates": {"lat": lat, "lng": lng},
+        "currency": currency.upper(),
         "radius_km": round(expanded_radius / 1000, 1),
         "food_spots": food_spots,
         "tourist_attractions": attractions,
+        "partner_booking_links": addons["booking_links"],
     }
-    
+
+
 geocode_tool = StructuredTool.from_function(
     func=geocode_address,
     name="geocode_address",
@@ -633,19 +793,28 @@ travel_tool = StructuredTool.from_function(
     args_schema=TravelInfoInput,
 )
 
-# ============================================================
-# WIKIPEDIA & PYTHON REPL TOOLS
-# ============================================================
-
 discover_nearby_tool = StructuredTool.from_function(
     func=discover_nearby_food_and_attractions,
     name="discover_nearby_food_and_attractions",
     description=(
-        "All-in-one nearby explorer: takes a landmark, station, or 'lat, lng' string, "
-        "and returns up to 6 nearby food spots and 6 tourist attractions with exact "
-        "distance_km, travel_time_mins, and estimated_local_fare in a single call."
+        "All-in-one nearby explorer: takes a landmark, station, or 'lat, lng' string plus "
+        "the traveler's preferred currency (e.g., INR, USD, EUR, GBP, AED), and returns up to "
+        "6 nearby food spots and 6 tourist attractions with distance_km, travel_time_mins, "
+        "estimated_local_fare in the user's currency, and tracked Klook/Tiqets/Kiwitaxi booking links."
     ),
     args_schema=DiscoverNearbyInput,
+)
+
+trip_addons_tool = StructuredTool.from_function(
+    func=get_trip_experiences_transfers_and_esim,
+    name="get_trip_experiences_transfers_and_esim",
+    description=(
+        "Get tracked affiliate booking links for sightseeing tours (Klook), museum/attraction tickets "
+        "(Tiqets), airport transfers & private cabs (Kiwitaxi, Welcome Pickups), self-drive car rentals "
+        "(Localrent), and international travel eSIMs (Yesim). Always call this when planning a trip "
+        "itinerary or when the user asks about sightseeing, cabs/transfers, car rentals, or SIM cards."
+    ),
+    args_schema=TripAddonsInput,
 )
 
 wikipedia = WikipediaAPIWrapper()
@@ -665,4 +834,5 @@ async def other_tools():
         nearby_tool,
         travel_tool,
         discover_nearby_tool,
+        trip_addons_tool,
     ]

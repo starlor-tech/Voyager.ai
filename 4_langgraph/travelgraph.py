@@ -15,6 +15,7 @@ from services import (
     stop_price_monitor,
     register_service_routes,
 )
+from currency_utils import get_inr_fx_rates
 
 import json
 import asyncio
@@ -75,6 +76,16 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash")
 GEMINI_EVALUATOR_MODEL = os.getenv("GEMINI_EVALUATOR_MODEL", "gemini-3.5-flash-lite")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
+
+def _extract_ai_text(msg: AIMessage) -> str:
+    if isinstance(msg.content, list):
+        parts = [
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in msg.content
+        ]
+        return "\n".join(p for p in parts if p).strip()
+    return str(msg.content or "").strip()
 
 
 # --------------------------------------------------
@@ -157,7 +168,7 @@ def build_chat_model(primary_model: Optional[str] = None):
 class TravelQueryCache:
     """
     Stores initial travel search responses in SQLite with TTL expiration.
-    Also deduplicates simultaneous identical requests across users via asyncio.Future.
+    Deduplicates simultaneous identical requests per currency across users.
     """
 
     def __init__(self, db_conn: aiosqlite.Connection, ttl_seconds: int = 3600):
@@ -184,10 +195,15 @@ class TravelQueryCache:
         await self.db_conn.commit()
 
     @staticmethod
-    def build_cache_key(query: str, success_criteria: str = "") -> tuple[str, str]:
+    def build_cache_key(
+        query: str,
+        success_criteria: str = "",
+        currency: str = "INR",
+    ) -> tuple[str, str]:
         norm_query = re.sub(r"\s+", " ", query.strip().lower())
         norm_criteria = re.sub(r"\s+", " ", (success_criteria or "").strip().lower())
-        raw_signature = f"{norm_query}||{norm_criteria}"
+        norm_curr = (currency or "INR").strip().upper()
+        raw_signature = f"{norm_curr}||{norm_query}||{norm_criteria}"
         cache_key = hashlib.sha256(raw_signature.encode("utf-8")).hexdigest()
         return cache_key, norm_query
 
@@ -248,8 +264,9 @@ class TravelQueryCache:
         query: str,
         success_criteria: str,
         compute_fn: Callable[[], Awaitable[str]],
+        currency: str = "INR",
     ) -> tuple[str, bool]:
-        cache_key, norm_query = self.build_cache_key(query, success_criteria)
+        cache_key, norm_query = self.build_cache_key(query, success_criteria, currency)
 
         cached_response = await self.get(cache_key)
         if cached_response is not None:
@@ -300,6 +317,9 @@ class State(TypedDict, total=False):
     retry_count: int
     final_answer: str
     tool_call_count: int
+    user_country: str
+    user_currency: str
+    fx_rate_from_inr: float
 
 
 class EvaluatorOutput(BaseModel):
@@ -329,7 +349,7 @@ class Sidekick:
         self.memory = None
         self.db_conn = None
         self.query_cache: Optional[TravelQueryCache] = None
-        self.worker_llm= None
+        self.worker_llm = None
 
     async def setup(self):
         self.db_conn = await aiosqlite.connect(DB_PATH)
@@ -372,11 +392,22 @@ class Sidekick:
 
     def get_system_prompt(self, state: State) -> str:
         available_tools = "\n".join(
-            [f"- {tool.name}: {tool.description[:140]}" for tool in self.tools]
+            [f"- {tool.name}: {tool.description[:150]}" for tool in self.tools]
+        )
+
+        user_country = state.get("user_country", "India")
+        user_currency = state.get("user_currency", "INR")
+        fx_rate = float(state.get("fx_rate_from_inr") or 1.0)
+
+        currency_rule = (
+            f"TRAVELER LOCATION & CURRENCY:\n"
+            f"- The traveler is based in **{user_country}** and expects all price recommendations in **{user_currency}**.\n"
+            f"- Pass `currency=\"{user_currency}\"` to `search_hotel_fares` and `discover_nearby_food_and_attractions`.\n"
+            f"- If any underlying flight or train tool returns prices in INR, convert them to **{user_currency}** "
+            f"using `1 INR = {fx_rate:.5f} {user_currency}` (and optionally note the original INR fare in parentheses).\n"
         )
 
         first_user_msg = ""
-
         for msg in state.get("messages", []):
             if isinstance(msg, HumanMessage):
                 first_user_msg = str(msg.content).lower()
@@ -388,21 +419,24 @@ class Sidekick:
         )
 
         if is_nearby_mode:
-            return f"""You are an expert Local Food & Tourist Discovery Assistant.
+            return f"""You are an expert Local Food, Sightseeing & Transit Discovery Assistant.
 CURRENT DATE & TIME: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+{currency_rule}
 
 AVAILABLE TOOLS:
 {available_tools}
 
 WORKFLOW & RULES FOR NEARBY DISCOVERY:
-1. Call `discover_nearby_food_and_attractions(location=..., radius_m=...)` ONCE using the user's starting landmark, station, or coordinates.
-2. Present the returned `food_spots` and `tourist_attractions` clearly with exact `distance_km`, `travel_time_mins`, `estimated_local_fare`, and `[View on Map](map_url)`.
-3. Never return an empty response—summarize all places returned by the tool.
+1. Call `discover_nearby_food_and_attractions(location=..., radius_m=..., currency="{user_currency}")` ONCE using the user's starting landmark, station, or coordinates.
+2. Present the returned `food_spots` and `tourist_attractions` clearly with exact `distance_km`, `travel_time_mins`, `estimated_local_fare` (in {user_currency}), `[View on Map](map_url)`, and `[Book Tickets](book_tickets_url)` where present.
+3. Also include the returned `partner_booking_links` so the traveler can book Klook tours, Tiqets attraction passes, Kiwitaxi/Welcome Pickups cabs, Localrent car rentals, or Yesim eSIMs.
+4. ONLY output URLs that appear verbatim in tool outputs. Never invent or modify URLs.
 
 OUTPUT FORMAT (use these exact Markdown headings):
 ## 1. Starting Point & Local Transit Overview
 ## 2. Famous Local Food & Iconic Eateries
-## 3. Top Tourist Attractions & Heritage Spots
+## 3. Top Tourist Attractions, Tickets & Local Experiences
 
 SUCCESS CRITERIA:
 {state.get("success_criteria", "")}
@@ -414,23 +448,26 @@ PREVIOUS EVALUATOR FEEDBACK:
         return f"""You are an expert AI Travel Planning & Deal-Comparison Assistant.
 CURRENT DATE & TIME: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
+{currency_rule}
+
 AVAILABLE TOOLS:
 {available_tools}
 
 WORKFLOW & RULES:
 1. Extract origin, destination, departure/return dates, travelers (adults/children/pets), and total budget. Ask if essential info is missing.
-2. Compare transport using `smart_search_flight_fares` (pass `return_date` for round-trips) and `search_train_fares` (`transport_type="train"`). Highlight `"cheapest": True` as Best Deal plus 2-3 alternatives.
-3. Compare hotels using `search_hotel_fares` with exact check-in/out dates; compare `rates_by_platform` and highlight `"cheapest": True`.
-4. For local discovery/attractions/food, use `geocode_address`, `search_nearby_places`, and `get_travel_info` (include 5-8 spots with exact distance and travel time).
-5. Sum Transport + Hotel + Local Transit/Food. If over budget, propose realistic budget-fitting adjustments.
-6. Never invent prices, schedules, or URLs. State platform/source for every price. Do not repeat identical tool calls.
-- ONLY output URLs that appear verbatim in tool outputs (`booking_url`, `booking_com_url`, `map_url`, or `link`). NEVER guess, shorten, or construct URLs yourself.
+2. Compare transport using `smart_search_flight_fares` (pass `return_date` for round-trips) and `search_train_fares` (`transport_type="train"`). Highlight `"cheapest": True` as Best Deal plus 2-3 alternatives in **{user_currency}**.
+3. Compare hotels using `search_hotel_fares(..., currency="{user_currency}")` with exact check-in/out dates; compare `booking_platform_rates` and include the tracked booking links (`klook_hotels_url`, `booking_com_url`, `agoda_url`) from the tool output.
+4. Call `get_trip_experiences_transfers_and_esim(destination=..., country=..., is_international=...)` so every itinerary includes tracked links for sightseeing tours (Klook), museum/attraction tickets (Tiqets), airport transfers & private cabs (Kiwitaxi, Welcome Pickups), self-drive car rentals (Localrent), and international travel eSIMs (Yesim).
+5. For local discovery/attractions/food, use `discover_nearby_food_and_attractions(..., currency="{user_currency}")` or `geocode_address` + `search_nearby_places`.
+6. Sum Transport + Hotel + Local Transit/Food in **{user_currency}**. If over budget, propose realistic budget-fitting adjustments.
+7. Never invent prices, schedules, or URLs. State platform/source for every price. Do not repeat identical tool calls.
+- ONLY output URLs that appear verbatim in tool outputs (`booking_url`, `klook_hotels_url`, `booking_com_url`, `agoda_url`, `klook_sightseeing`, `tiqets_attractions`, `kiwitaxi_airport_cab`, `welcome_pickups_transfer`, `localrent_car_rental`, `yesim_travel_esim`, `map_url`, or `link`). NEVER guess, shorten, or construct URLs yourself.
 
 OUTPUT FORMAT (use these exact Markdown headings):
-## 1. Trip Summary & Budget Breakdown
+## 1. Trip Summary & Budget Breakdown ({user_currency})
 ## 2. Flight & Ground Transit Options
-## 3. Recommended Hotels (Multi-Platform Deals)
-## 4. Top Tourist Attractions & Local Transit
+## 3. Recommended Hotels (Klook, Booking.com & Agoda Deals)
+## 4. Sightseeing, Airport Transfers, Car Rentals & Travel eSIM
 
 SUCCESS CRITERIA:
 {state.get("success_criteria", "")}
@@ -446,10 +483,10 @@ PREVIOUS EVALUATOR FEEDBACK:
         for msg in state.get("messages", []):
             if isinstance(msg, SystemMessage):
                 continue
-            if isinstance(msg, ToolMessage) and len(str(msg.content)) > 1800:
+            if isinstance(msg, ToolMessage) and len(str(msg.content)) > 2200:
                 conversation.append(
                     ToolMessage(
-                        content=str(msg.content)[:1800] + "\n...[truncated]",
+                        content=str(msg.content)[:2200] + "\n...[truncated]",
                         tool_call_id=msg.tool_call_id,
                         name=msg.name,
                     )
@@ -464,12 +501,12 @@ PREVIOUS EVALUATOR FEEDBACK:
                 content=(
                     f"Revise your previous travel plan based on this quality review:\n"
                     f"{feedback}\n\n"
-                    f"Ensure all tool-grounded fares, booking links, and success criteria are satisfied."
+                    f"Ensure all tool-grounded fares in {state.get('user_currency', 'INR')}, booking links, and success criteria are satisfied."
                 )
             )
             conversation.append(revision_prompt)
             extra_messages.append(revision_prompt)
-        
+
         hit_tool_limit = state.get("tool_call_count", 0) >= MAX_TOOL_LOOPS
         if hit_tool_limit:
             wrap_up_prompt = HumanMessage(
@@ -485,32 +522,19 @@ PREVIOUS EVALUATOR FEEDBACK:
             active_llm = self.worker_llm_with_tools
 
         messages = [system_message] + conversation
-        response = await llm_limiter.invoke(self.worker_llm_with_tools, messages)
+        response = await llm_limiter.invoke(active_llm, messages)
 
         updates: Dict[str, Any] = {"messages": extra_messages + [response]}
 
         if getattr(response, "tool_calls", None) and not hit_tool_limit:
             updates["tool_call_count"] = state.get("tool_call_count", 0) + 1
         else:
-            if isinstance(response.content, list):
-                text_parts = [
-                    block.get("text", "") if isinstance(block, dict) else str(block)
-                    for block in response.content
-                ]
-                extracted_text = "\n".join(p for p in text_parts if p).strip()
-            else:
-                extracted_text = str(response.content or "").strip()
+            extracted_text = _extract_ai_text(response)
 
             if not extracted_text:
                 for prev_msg in reversed(state.get("messages", [])):
                     if isinstance(prev_msg, AIMessage) and prev_msg.content:
-                        if isinstance(prev_msg.content, list):
-                            extracted_text = "\n".join(
-                                b.get("text", "") if isinstance(b, dict) else str(b)
-                                for b in prev_msg.content
-                            ).strip()
-                        else:
-                            extracted_text = str(prev_msg.content).strip()
+                        extracted_text = _extract_ai_text(prev_msg)
                         if extracted_text:
                             break
 
@@ -545,11 +569,12 @@ PREVIOUS EVALUATOR FEEDBACK:
 
     async def evaluator(self, state: State) -> Dict[str, Any]:
         last_response = state.get("final_answer", "")
+        target_curr = state.get("user_currency", "INR")
 
         system_message = (
             "You are a strict quality evaluator for an AI Travel & Deal-Comparison Planner. "
             "Verify that live tool outputs were used accurately, prices were not hallucinated, "
-            "and the user's budget and success criteria were met."
+            f"recommendations are expressed in {target_curr}, and the user's budget and success criteria were met."
         )
 
         user_message = f"""CONVERSATION AND TOOL RESULTS:
@@ -563,8 +588,8 @@ FINAL TRAVEL PLAN:
 
 CHECKLIST:
 1. Are source, destination, and dates accurate?
-2. Were flight/train and hotel platform options compared from tool outputs with cheapest highlighted?
-3. Are all prices grounded in tool results (zero hallucinated fares)?
+2. Were flight/train, hotel (Klook/Booking.com/Agoda), and sightseeing/transfer/eSIM links included from tool outputs?
+3. Are all prices grounded in tool results and formatted in {target_curr} (zero hallucinated fares)?
 4. Is total cost math accurate against the user's budget?
 5. If essential user details are missing and the assistant asked for them, set `user_input_needed = True` and `success_criteria_met = True`.
 6. Do not penalize transparent explanations when an external API returns empty/error results.
@@ -633,22 +658,30 @@ CHECKLIST:
         thread_id: Optional[str] = None,
         success_criteria: Optional[str] = None,
         history: Optional[List[Dict[str, str]]] = None,
+        user_country: str = "India",
+        user_currency: str = "INR",
     ):
         session_thread_id = thread_id or str(uuid.uuid4())
+        clean_currency = (user_currency or "INR").upper().strip()
+        fx_rate = (
+            1.0
+            if clean_currency == "INR"
+            else float(get_inr_fx_rates().get(clean_currency, 0.0118))
+        )
 
         resolved_criteria = (
             success_criteria.strip()
             if success_criteria and success_criteria.strip()
             else (
-                "Create a complete, budget-aware travel plan comparing live flight, train/bus, "
-                "and hotel deals, along with a realistic day-wise itinerary."
+                f"Create a complete, budget-aware travel plan in {clean_currency} comparing live flight, "
+                "train/bus, and hotel deals, plus sightseeing, airport transfers, and eSIM options."
             )
         )
 
         config = {"configurable": {"thread_id": session_thread_id}, "recursion_limit": 40}
 
         async def _execute_graph_packed() -> str:
-            state = {
+            state: State = {
                 "messages": [HumanMessage(content=message)],
                 "success_criteria": resolved_criteria,
                 "feedback_on_work": None,
@@ -657,6 +690,9 @@ CHECKLIST:
                 "retry_count": 0,
                 "tool_call_count": 0,
                 "final_answer": "",
+                "user_country": user_country or "India",
+                "user_currency": clean_currency,
+                "fx_rate_from_inr": fx_rate,
             }
             try:
                 result = await self.graph.ainvoke(state, config=config)
@@ -706,6 +742,7 @@ CHECKLIST:
                 query=message,
                 success_criteria=resolved_criteria,
                 compute_fn=_execute_graph_packed,
+                currency=clean_currency,
             )
         else:
             packed_response = await _execute_graph_packed()
@@ -729,6 +766,9 @@ CHECKLIST:
                         AIMessage(content=final_answer),
                     ],
                     "final_answer": final_answer,
+                    "user_country": user_country or "India",
+                    "user_currency": clean_currency,
+                    "fx_rate_from_inr": fx_rate,
                 },
             )
 
@@ -798,6 +838,8 @@ class ChatRequest(BaseModel):
     )
     success_criteria: Optional[str] = None
     history: Optional[List[Dict[str, str]]] = None
+    country: Optional[str] = None
+    currency: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -808,6 +850,7 @@ class ChatResponse(BaseModel):
     success_criteria: str
     evaluator_feedback: str
     criteria_met: bool
+    currency: str
 
 
 @app.get("/health")
@@ -823,6 +866,9 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
         if raw_thread.startswith(f"{current_user['user_id']}:")
         else f"{current_user['user_id']}:{raw_thread}"
     )
+    active_country = (request.country or current_user.get("country") or "India").strip()
+    active_currency = (request.currency or current_user.get("currency") or "INR").strip().upper()
+
     (
         updated_history,
         session_thread_id,
@@ -835,6 +881,8 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
         thread_id=scoped_thread_id,
         success_criteria=request.success_criteria,
         history=request.history,
+        user_country=active_country,
+        user_currency=active_currency,
     )
     return ChatResponse(
         thread_id=session_thread_id,
@@ -844,6 +892,7 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
         success_criteria=resolved_criteria,
         evaluator_feedback=evaluator_feedback,
         criteria_met=criteria_met,
+        currency=active_currency,
     )
 
 
