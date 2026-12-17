@@ -29,6 +29,8 @@ ALLOWED_AFFILIATE_HOSTS = (
     "viator.com",
     "klook.com",
     "yesim.app",
+    "kkday.com",
+    "aviasales.com"
     "kiwitaxi.com",
     "localrent.com",
     "welcomepickups.com",
@@ -134,6 +136,8 @@ def _inject_affiliate_params_sync(raw_url: str, sub_id: str = "voyagerai") -> tu
         "kiwitaxi.com": "kiwitaxi",
         "localrent.com": "localrent",
         "welcomepickups.com": "welcomepickups",
+        "kkday.com": "kkday",
+        "aviasales.com": "aviasales",
         "tiqets.com": "tiqets",
     }
     for domain_key, label in brand_map.items():
