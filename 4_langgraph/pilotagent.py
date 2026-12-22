@@ -26,7 +26,7 @@ COPILOT_TOOLS = [
 ]
 
 llm = ChatGoogleGenerativeAI(
-    model=os.getenv("GEMINI_COPILOT_MODEL", "gemini-2.5-flash"),
+    model=os.getenv("GEMINI_COPILOT_MODEL", "gemini-4.0-flash"),
     google_api_key=os.getenv("GOOGLE_API_KEY"),
     temperature=0.3,
 ).bind_tools(COPILOT_TOOLS)
