@@ -86,4 +86,18 @@ Rules:
     result = await copilot_graph.ainvoke(
         {"messages": [system_prompt, HumanMessage(content=content_blocks)]}
     )
-    return result["messages"][-1].content
+    
+    def _extract_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+        return "\n".join(parts).strip()
+    return str(content or "")
+
+return _extract_text(final_msg.content)

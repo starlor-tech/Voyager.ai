@@ -284,6 +284,18 @@ class TravelQueryCache:
 
         try:
             response_text = await compute_fn()
+
+            if isinstance(response_text, list):
+    response_text = "\n".join(
+        item["text"] if isinstance(item, dict) and "text" in item else str(item)
+        for item in response_text
+    ).strip()
+elif response_text is None:
+    response_text = ""
+else:
+    response_text = str(response_text)
+
+
             lowered = (response_text or "").lower()
             should_cache = (
                 bool(response_text and response_text.strip())
