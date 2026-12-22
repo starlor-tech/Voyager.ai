@@ -49,6 +49,20 @@ def build_copilot_graph():
 copilot_graph = build_copilot_graph()
 
 
+def _extract_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+        return "\n".join(parts).strip()
+    return str(content or "")
+
+
 async def run_copilot(
     message: str,
     lat: Optional[float],
@@ -86,18 +100,6 @@ Rules:
     result = await copilot_graph.ainvoke(
         {"messages": [system_prompt, HumanMessage(content=content_blocks)]}
     )
-    
-    def _extract_text(content) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and "text" in item:
-                parts.append(str(item["text"]))
-        return "\n".join(parts).strip()
-    return str(content or "")
 
-return _extract_text(final_msg.content)
+    final_msg = result["messages"][-1]
+    return _extract_text(final_msg.content)
