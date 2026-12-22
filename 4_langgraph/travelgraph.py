@@ -541,16 +541,19 @@ PREVIOUS EVALUATOR FEEDBACK:
 
         if getattr(response, "tool_calls", None) and not hit_tool_limit:
             updates["tool_call_count"] = state.get("tool_call_count", 0) + 1
+        elif getattr(response, "tool_calls", None) and hit_tool_limit:
+            # Strip leftover tool_calls so router goes to evaluator cleanly
+            updates["messages"] = extra_messages + [
+                AIMessage(content=_extract_ai_text(response) or "I have gathered the travel data above.")
+            ]
         else:
             extracted_text = _extract_ai_text(response)
-
             if not extracted_text:
                 for prev_msg in reversed(state.get("messages", [])):
                     if isinstance(prev_msg, AIMessage) and prev_msg.content:
                         extracted_text = _extract_ai_text(prev_msg)
                         if extracted_text:
                             break
-
             if extracted_text:
                 updates["final_answer"] = extracted_text
 
@@ -561,7 +564,7 @@ PREVIOUS EVALUATOR FEEDBACK:
         if (
             isinstance(last_message, AIMessage)
             and last_message.tool_calls
-            and state.get("tool_call_count", 0) < MAX_TOOL_LOOPS
+            and state.get("tool_call_count", 0) <= MAX_TOOL_LOOPS
         ):
             return "tools"
         return "evaluator"
