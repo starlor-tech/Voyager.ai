@@ -17,6 +17,8 @@ from services import (
 )
 from currency_utils import get_inr_fx_rates
 
+from pilotagent import run_copilot
+
 import json
 import asyncio
 import hashlib
@@ -852,6 +854,21 @@ class ChatResponse(BaseModel):
     criteria_met: bool
     currency: str
 
+class CopilotRequest(BaseModel):
+    message: str
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    currency: Optional[str] = None
+    country: Optional[str] = None
+    image_base64: Optional[str] = None
+    image_mime: str = "image/jpeg"
+
+
+class CopilotResponse(BaseModel):
+    reply: str
+    cache_hit: bool = False
+    currency: str
+
 
 @app.get("/health")
 async def health_check():
@@ -892,6 +909,65 @@ async def chat(request: ChatRequest, current_user: dict = Depends(get_current_us
         success_criteria=resolved_criteria,
         evaluator_feedback=evaluator_feedback,
         criteria_met=criteria_met,
+        currency=active_currency,
+    )
+
+@app.post("/chat/copilot", response_model=CopilotResponse)
+async def chat_copilot(
+    request: CopilotRequest,
+    current_user: Optional[dict] = Depends(get_current_user),
+):
+    active_country = (
+        request.country
+        or (current_user.get("country") if current_user else None)
+        or "India"
+    ).strip()
+    active_currency = (
+        request.currency
+        or (current_user.get("currency") if current_user else None)
+        or "INR"
+    ).strip().upper()
+
+    msg_lower = request.message.lower()
+    is_directions_query = any(
+        kw in msg_lower for kw in ("lost", "route map", "directions", "navigate", "way back")
+    )
+    use_cache = (
+        not request.image_base64
+        and not is_directions_query
+        and sidekick_agent.query_cache is not None
+    )
+
+    async def _compute() -> str:
+        return await run_copilot(
+            message=request.message,
+            lat=request.lat,
+            lng=request.lng,
+            currency=active_currency,
+            country=active_country,
+            image_base64=request.image_base64,
+            image_mime=request.image_mime,
+        )
+
+    cache_hit = False
+    if use_cache:
+        # Round GPS to ~1.1km grid so nearby users share cached food/emergency/timing answers
+        lat_bucket = f"{request.lat:.2f}" if request.lat is not None else "none"
+        lng_bucket = f"{request.lng:.2f}" if request.lng is not None else "none"
+        cache_query = f"copilot||{lat_bucket},{lng_bucket}||{request.message}"
+
+        reply, cache_hit = await sidekick_agent.query_cache.get_or_compute(
+            query=cache_query,
+            success_criteria="live_trip_copilot",
+            compute_fn=_compute,
+            currency=active_currency,
+        )
+    else:
+        reply = await _compute()
+
+    return CopilotResponse(
+        reply=reply,
+        cache_hit=cache_hit,
         currency=active_currency,
     )
 

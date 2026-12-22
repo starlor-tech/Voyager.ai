@@ -30,7 +30,7 @@ ALLOWED_AFFILIATE_HOSTS = (
     "klook.com",
     "yesim.app",
     "kkday.com",
-    "aviasales.com"
+    "aviasales.com",
     "kiwitaxi.com",
     "localrent.com",
     "welcomepickups.com",
@@ -557,9 +557,10 @@ def register_service_routes(get_db_conn: Callable[[], Optional[aiosqlite.Connect
         user_id: Optional[str] = Query(None),
     ):
         parsed = urlparse(url)
-        host = parsed.netloc.lower()
+        host = parsed.netloc.lower().split(":")[0]
+        host_allowed = any(host == h or host.endswith(f".{h}") for h in ALLOWED_AFFILIATE_HOSTS)
 
-        if parsed.scheme not in ("http", "https") or not any(h in host for h in ALLOWED_AFFILIATE_HOSTS):
+        if parsed.scheme not in ("http", "https") or not host_allowed:
             raise HTTPException(status_code=400, detail="Unsupported booking destination URL.")
 
         partner_url, partner = await resolve_affiliate_url_async(url, sub_id=source)
